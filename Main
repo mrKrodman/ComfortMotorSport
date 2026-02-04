@@ -1,0 +1,328 @@
+/* Байт setup: 
+bit0 - если 1, то запрещает перерисовывать экран по совпадению таймера1 (выдерживается пауза для отображения времени круга
+bit1 - выставляется в 1 пока луч ворот прерван. При восстановлении луча сбрасывается в 0. Чтобы пока отображается время круга не начало считать новый
+bit2 - флаг работы телеметрии. Выставляется в 0 только в режиме standby. Служит для того, чтобы в момент включения телеметрии определить, было ли выключено питание в момент работы, чтобы восстановить из памяти данные кругов
+
+*/
+#include <avr/io.h>
+#include <avr/eeprom.h>
+#define F_CPU 8000000UL
+#include <util/delay.h>
+#include <avr/interrupt.h>
+#define gate ~PINC & (1<<0)
+#define start ~PIND & (1<<3)
+#define stop ~PIND & (1<<2)
+unsigned char setup = 0b00000000;
+unsigned char adr = 0;
+unsigned char i = 0;
+unsigned char nlap = 0;
+unsigned char razr1 = 0, razr2 = 0, razr3 = 0, razr4 = 0, razr5 = 0;
+unsigned char SYMBOL [32] = {0xdb,0x18,0xf2,0xba,0x39,0xab,0xeb,0x1a,0xfb,0xbb,0x7b,0xc3,0xe3,0x63,0xeb,0x79,0xd8,0xc1,0x73,0xd9,0xb9,0x20,0x2,0x80,0x41,0x61,0x38,0x0,0x9a,0xc0,0x88,0x82};
+unsigned char SYMBOLd [10] ={0xdf, 0x1c, 0xf6, 0xbe, 0x3d, 0xaf, 0xef, 0x1e, 0xff, 0xbf};
+unsigned short int mig = 0; //В этой переменной хранится время в сотых секунды
+unsigned short int LAP [10] = {0,0,0,0,0,0,0,0,0,0};
+	
+	void razbivka (unsigned int chislo);
+	void vyvod (void);
+	void vyvod_txt (void);
+	void standby (void);
+	void ready();
+	void count();
+	void finish (void);
+	int main(void);
+	
+ISR (TIMER1_COMPB_vect) //Счет сотых секунд времени
+{
+	mig++;
+	TCNT1 = 0; // Сбрасываем регистр таймера
+	OCR1B = 9996; //Устанавливаем прерывание по совпадению
+	
+	if (setup&(1<<0)){return;}
+	
+	razr5 = mig/6000; // Выделяем минуты
+	razr4 = mig%6000/1000; // Выделяем десятки секунд
+	razr3 = mig%6000%1000/100; // Выделяем секунды
+	razr2 = mig%6000%1000%100/10; // Выделяем десятые секунды
+	razr1 = mig%6000%1000%100%10; // Выделяем сотые секунды
+	
+	if (razr1 != 0) {return;}
+		
+		SPDR = SYMBOL[razr1]; // Передаем в регистр разряд сотых секунд
+		while(!(SPSR & (1<<SPIF)));//подождем пока данные передадутся
+		SPDR = SYMBOL[razr2]; // Передаем в регистр разряд десятых секунд
+		while(!(SPSR & (1<<SPIF)));//подождем пока данные передадутся
+		SPDR = SYMBOLd[razr3]; // Передаем в регистр разряд секунд
+		while(!(SPSR & (1<<SPIF)));//подождем пока данные передадутся
+		SPDR = SYMBOL[razr4]; // Передаем в регистр разряд десяток секунд
+		while(!(SPSR & (1<<SPIF)));//подождем пока данные передадутся
+		SPDR = SYMBOLd[razr5]; // Передаем в регистр разряд минут
+		while(!(SPSR & (1<<SPIF)));//подождем пока данные передадутся
+		//сгенерируем отрицательный фронт для записи в STORAGE REGISTER
+		PORTB |= (1<<PORTB2); //высокий уровень
+		PORTB &= ~(1<<PORTB2); //низкий уровень
+
+		PORTB |=(1<<1);
+		PORTB &=~(1<<1);
+		return;
+	}
+	
+ISR (TIMER0_OVF_vect)
+{
+	i++;
+if (i<127)
+	{
+	razr1=nlap, razr2=21, razr3=18, razr4=10, razr5=17; // LAP-...
+	vyvod_txt();
+	}
+if (i>=127)
+{
+	razbivka (LAP[nlap]);
+	vyvod();
+}
+	
+}
+
+ISR (INT0_vect) // Обработка кнопки 2 (Стоп/Вправо)
+{
+	nlap++;
+	if (nlap>9){nlap = 1;}
+	if (LAP[nlap]==0){nlap = 1;}
+	TCNT0 = 0;
+	i = 0;
+	_delay_ms(200);
+	if ((start)&&(stop))
+	{
+		_delay_ms(100);
+		if ((start)&&(stop)){standby();}
+	}
+	return;
+} 
+
+ISR (INT1_vect) // Обработка кнопки 1 (Старт/Влево)
+{
+	nlap--;
+	if (nlap < 1){nlap = 9;}
+	if (LAP[nlap] == 0)
+	{
+		for (nlap = nlap; LAP[nlap]==0; nlap--)
+		{
+		}
+	}
+	TCNT0 = 0;
+	i = 0;
+	_delay_ms(200);
+	if ((start)&&(stop))
+	{
+		_delay_ms(100);
+		if ((start)&&(stop)){standby();}
+		}
+	return;
+}
+
+void razbivka (unsigned int chislo)
+{
+	razr5 = chislo/6000; // Выделяем минуты
+	razr4 = chislo%6000/1000; // Выделяем десятки секунд
+	razr3 = chislo%6000%1000/100; // Выделяем секунды
+	razr2 = chislo%6000%1000%100/10; // Выделяем десятые секунды
+	razr1 = chislo%6000%1000%100%10; // Выделяем сотые секунды
+	return;
+}
+
+void vyvod (void)
+{
+	SPDR = SYMBOL[razr1]; // Передаем в регистр разряд сотых секунд
+	while(!(SPSR & (1<<SPIF)));//подождем пока данные передадутся
+	SPDR = SYMBOL[razr2]; // Передаем в регистр разряд десятых секунд
+	while(!(SPSR & (1<<SPIF)));//подождем пока данные передадутся
+	SPDR = SYMBOLd[razr3]; // Передаем в регистр разряд секунд
+	while(!(SPSR & (1<<SPIF)));//подождем пока данные передадутся
+	SPDR = SYMBOL[razr4]; // Передаем в регистр разряд десяток секунд
+	while(!(SPSR & (1<<SPIF)));//подождем пока данные передадутся
+	SPDR = SYMBOLd[razr5]; // Передаем в регистр разряд минут
+	while(!(SPSR & (1<<SPIF)));//подождем пока данные передадутся
+	//сгенерируем отрицательный фронт для записи в STORAGE REGISTER
+	PORTB |= (1<<PORTB2); //высокий уровень
+	PORTB &= ~(1<<PORTB2); //низкий уровень
+// 	PORTB |=(1<<1);
+// 	PORTB &=~(1<<1);
+return;
+}
+
+void vyvod_txt (void)
+{
+	SPDR = SYMBOL[razr1]; // Передаем в регистр разряд сотых секунд
+	while(!(SPSR & (1<<SPIF)));//подождем пока данные передадутся
+	SPDR = SYMBOL[razr2]; // Передаем в регистр разряд десятых секунд
+	while(!(SPSR & (1<<SPIF)));//подождем пока данные передадутся
+	SPDR = SYMBOL[razr3]; // Передаем в регистр разряд секунд
+	while(!(SPSR & (1<<SPIF)));//подождем пока данные передадутся
+	SPDR = SYMBOL[razr4]; // Передаем в регистр разряд десяток секунд
+	while(!(SPSR & (1<<SPIF)));//подождем пока данные передадутся
+	SPDR = SYMBOL[razr5]; // Передаем в регистр разряд минут
+	while(!(SPSR & (1<<SPIF)));//подождем пока данные передадутся
+	//сгенерируем отрицательный фронт для записи в STORAGE REGISTER
+	PORTB |= (1<<PORTB2); //высокий уровень
+	PORTB &= ~(1<<PORTB2); //низкий уровень
+	PORTB |=(1<<1);
+	PORTB &=~(1<<1);
+
+}
+
+void standby (void)
+{
+	TCCR0 = 0;
+	TIMSK = 0;
+	TCNT0 = 0;
+	GICR = 0;
+	MCUCR = 0; // Прерывание по спадающему фронту
+	mig = 0;
+	nlap = 0;
+	setup &=~(1<<0);
+	LAP[0] = 0;LAP[1] = 0;LAP[2] = 0;LAP[3] = 0;LAP[4] = 0;LAP[5] = 0;LAP[6] = 0;LAP[7] = 0;LAP[8] = 0;LAP[9] = 0; // Очистка массива кругов
+	eeprom_write_byte(100,0);
+	for (adr=2;adr<20;adr++)
+	{
+		eeprom_write_byte(adr,0);
+	}
+	PORTB |=(1<<1);
+	_delay_ms(500);
+	PORTC |=(1<<1);
+	razr1=27; razr2=28; razr3=31; razr4=11; razr5=27; //
+	vyvod_txt();
+	while (1)
+	{
+		while(1)
+		if (start)
+		{
+			PORTB &=~(1<<1);
+			ready ();
+		}
+		
+	}
+}
+
+void ready()
+{
+	if (gate)
+	{
+		razr1=27, razr2=26, razr3=21, razr4=25, razr5=27; // 
+		vyvod_txt();
+		while(1)
+		{
+			if (~gate){standby();}
+			if ((start)&&(stop)){standby();}
+		}
+		}
+	razbivka(mig);
+	vyvod();
+	while(1)
+	{
+	if (gate)
+	{
+		count();
+	}
+	if ((start) && (stop))
+	{
+		_delay_ms(100);
+		if ((start)&&(stop)){standby();}
+	}
+}
+}
+
+void count(){//============================================================== Запуск таймера
+	TCCR1B |= (1<<CS11); // Включение таймера счетчика без делителя
+	TIMSK |= (1<<OCIE1B);
+	TCNT1 = 0; //Обнуляем таймер
+	OCR1B = 9997;
+	sei();
+	PORTC &=~(1<<1);
+ 	_delay_ms(10000);
+	setup |= (1<<1); // установка бита, который не дает повторно считать круг, пока не сбросятся ворота
+	
+	while(1)
+	{
+			if ((setup==(1<<1))&&(~gate)&&(mig>1000)) {setup&=~(1<<1);}
+			if ((gate)&&(~setup&(1<<1)))
+				{ // Если сработали ворота
+				setup |= (1<<0);
+				nlap++;			// Инкрементировать номер круга
+				LAP[nlap]=mig;	// Записать в массив номер круга и результат
+				mig = 0;		// Обнулить время круга
+					
+					adr = 100;
+					eeprom_write_byte(adr,1); // Установка бита состояния работы
+					adr=(nlap*2);
+					eeprom_write_word(adr,LAP[nlap]);
+					
+				razbivka(LAP[nlap]);
+				vyvod();
+				_delay_ms(2500);
+				setup |= (1<<1);
+				setup &=~(1<<0);
+			
+				}
+				
+			if (stop){finish();}
+ 			if (~gate){setup&=~(1<<1);}
+			
+		}
+	}
+	
+void finish (void)
+{
+	TCCR1B = 0; // Остановка таймера счетчиа 
+	TCCR0 = 0;
+	mig = 0;
+	TCNT1 = 0;
+	if (nlap == 0)
+	{
+		ready();
+	}
+	razbivka(LAP[nlap]);
+	vyvod();
+	_delay_ms(500);
+		TCCR0 |= (1<<CS02);
+		TIMSK |= (1<<0);
+		TCNT0 = 0;
+			GICR |=(1<<INT0)|(1<<INT1);
+			MCUCR  |=(1<<ISC01)|(1<<ISC11); // Прерывание по спадающему фронту
+			sei();
+			
+	while(1)
+	{
+	}
+
+}
+
+int main(void){
+	//========================== Подключение SPI для вывода в сдвиговый регистр
+	DDRB |= ((1<<PORTB1)|(1<<PORTB2)|(1<<PORTB3)|(1<<PORTB5)); //ножки SPI на выход
+	PORTB &= ~((1<<PORTB2)|(1<<PORTB3)|(1<<PORTB5)); //низкий уровень
+	PORTB |=(1<<1);
+	SPCR = ((1<<SPE)|(1<<MSTR));//Включим шину, объявим ведущим
+	//================================================================================= Конфигурация I/O
+	DDRC |= (1<<2)|(1<<3)|(1<<4)|(1<<5); //Порты С2-С5 выход на светофор и С1 - светодиод питания
+	DDRC |=(1<<1);
+	PORTC |= (1<<0); // Подтяжка питания на С0 - вход датчика ворот
+	DDRD &=~((1<<2)|(1<<3)); // Порты D2, D3 кнопки управления
+	PORTD |=(1<<2)|(1<<3); // подключение подтяжки на кнопки
+	mig = 0;
+	nlap = 0;
+	setup &=~(1<<0);
+	_delay_ms(500);
+	
+ 		unsigned char a = eeprom_read_byte(100);
+		if (a==1){
+			for (adr=2;adr<20;adr=adr+2)
+			{
+			nlap++;
+			LAP[nlap] = eeprom_read_word(adr);	
+			}
+			nlap=1;
+			
+			finish();
+ 			}
+standby();
+}
+
